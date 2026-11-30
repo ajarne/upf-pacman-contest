@@ -1,666 +1,203 @@
-# Educational use of UC Berkeley CS188 Pacman, http://ai.berkeley.edu.
-# Retain the framework's attribution and follow the teaching staff's rules
-# for distributing course solutions. This file is a complete team module.
-"""Learn opponent tendencies, track hidden positions, and coordinate by EV."""
-
-from collections import defaultdict, deque, namedtuple
-import heapq
-import math
+"""Structured move policy. No opponent imports, rollouts, route extraction or search at decision time."""
+from collections import deque
 import random
-import time
+import numpy as np
+from contest.game import Agent
 
-from contest.capture_agents import CaptureAgent
-from contest.distance_calculator import Distancer
-from contest.game import Configuration, Directions
-from contest.util import manhattan_distance
+# Neutral log-parameters are a domain-informed starting point, not trained weights.
+PARAMS = {'object': [-0.022424344862035674, 3.680848242225225, -13.00566381394016, 5.5608922251887245, 4.648561785907591, 1.3849065020394207, 2.1888862915327474, 0.5426256868077196, -1.3168519058782286, -1.6096776937211754, -2.891354999987005, -1.880582707897283, 2.500456417699423, 1.501749846596636, -0.4222073385474922, -17.343203819455255, 0.5837335892452327, 3.2160203903451268, 2.921083220726626, 26.286372019261275, 64.99904801364337, -2.332273297778028, 0.7138672646245416, -1.2610447563149738, -4.339375020233946, -1.4890218649510574, -3.857986406420134, 0.24576056029442064, -4.101539058683145, -0.45399615721515646, -33.536101016752525, -10.333797915270729, -31.76507079496241, 0.0, 0.0, 0.0, -0.0010776970450917583, -0.011605340213703906, -0.015380680590746175, -0.0010388268591426772, 0.048944683220871685, -1.411301681497136], 'edge': [-0.9999488926442263, -1.264994667175335], 'move': [17.277011096308687, -30.15811732462315, -10.158523604290787, -1.5872690090671007, -0.4126897282898623, -0.8547088363275395, -0.2519548451685884, -0.09448305838264517, -0.897866674721646, 1.4971330633389512, 1.4641495973808212, -1.0531900100717169e-07, 3.6547766052580486e-08], 'groups': [[-0.008560668024406352, -0.027740211926475328, 0.05999705578106914, -0.06710409119848743, 0.11369105625927416, -0.020578173015856967, -0.03872269501225593, 0.0560686606090419, 0.04402779376995585, -0.0783009944608501, -0.04828665329554616, -0.03350746225242009], [0.20237450430648563, 0.007118222663834315, 0.0977440453027786, 0.04595299416415275, -0.026874331053949607, -0.011521963908517585, -0.0066912042868051795, -0.03380337319597592, -0.06432944533327216, -0.010961324687333044, 0.02920911456490438, -0.039388672254430095], [0.12216076469105587, -0.07831322058701362, 0.010610267611104831, -0.002362245230356552, 0.08893904299272803, 0.042251339267848735, 0.14848446202991714, -0.051481842420268764, 0.03212477174736688, -0.030150243030827598, 0.08675242421003336, -0.11458283271625952], [0.0811708274391486, -0.07378811166869, 0.020780286490792634, -0.014529433867719203, 0.05786921331598954, 0.06046187821517002, -0.001960013322493849, 0.08731401305751534, 0.033376910770740835, 0.054345244636586375, -0.033369795811317944, -0.04023007910648349], [0.09673189292025815, 0.08874027503642216, -0.12346207612355746, 0.09527956665220372, -0.004848629046594395, -0.11652142823102946, -0.09261430678522632, -0.03789617140450042, 0.054037571879179624, 0.11493183702363872, -0.017019221708352187, 0.07203037326999291], [0.06258927924706964, 0.029132256808474127, -0.03169957876526713, 0.00919086783663134, 0.0637825548179378, 0.18787233668787495, 0.0845686327650097, 0.015219503758693805, 0.012298283901626772, 0.11818391981594757, -0.03836294010623339, 0.022311342955610807], [0.08577281647490621, 0.08632278938522397, 0.009550200670559382, 0.007763410293460075, -0.12363874903732774, -0.15500883545545713, 0.0375200626703848, -0.012907665817552557, -0.14509549257334417, -0.005811833716439612, 0.001937656930377966, 0.08231875563538481]]}
+NAMES=('East','West','North','South','Stop')
+DELTAS=((1,0),(-1,0),(0,1),(0,-1),(0,0))
+def clip(x,a,b):return max(a,min(b,x))
 
+class Geometry:
+    def __init__(self,s,red):
+        w=s.get_walls();self.xy=sorted(w.as_list(False));n=len(self.xy)
+        self.idx=idx={p:i for i,p in enumerate(self.xy)}
+        self.moves=nb=np.array([[idx.get((x+a,y+b),i) for a,b in DELTAS] for i,(x,y) in enumerate(self.xy)])
+        self.xyarr=np.asarray(self.xy);self.home=(self.xyarr[:,0]<w.width//2)==red
+        self.gates=np.array([i for i,(x,y) in enumerate(self.xy) if x==w.width//2-int(red)
+                             and (x+(1 if red else -1),y) in idx])
+        eg=0 if red else 1
+        self.otherg=nb[self.gates,eg]
+        self.dist=d=np.full((n,n),999,dtype=np.int16)
+        adj=[set(map(int,ns))-{i} for i,ns in enumerate(nb)]
+        for i in range(n):
+            q=deque([i]);row=d[i];row[i]=0
+            while q:
+                a=q.popleft();nxt=int(row[a])+1
+                for b in adj[a]:
+                    if row[b]==999:row[b]=nxt;q.append(b)
+        # Peel cul-de-sacs. This encodes shared exits without computing a move to them.
+        deg=list(map(len,adj));q=deque(i for i,x in enumerate(deg) if x==1);removed=[]
+        while q:
+            i=q.popleft()
+            others=[j for j in adj[i] if deg[j]>0]
+            if not others:continue
+            j=others[0];removed.append((i,j));deg[i]=0;deg[j]-=1
+            if deg[j]==1:q.append(j)
+        mouth=np.arange(n)
+        for i,j in reversed(removed):mouth[i]=mouth[j]
+        self.mouth=mouth;self.depth=d[np.arange(n),mouth]
+        self.nearhome=d[:,self.gates].min(1)
 
-PLAN_SECONDS = 0.055
-ROLLOUT_CYCLES = 12
-ROLLOUT_SAMPLES = 4
-MAX_PAIRS = 6
-REPLAN_PLIES = 8
-SWITCH_COST = 0.08
-PRIOR_STRENGTH = 12
-DISCOUNT = 0.97
-EMERGENCY_LOAD = 8
+class Team:
+    def __init__(self):
+        self.board=None;self.targets={};self.sights={};self.bite={};self.defended=None;self.registered=set()
+    def reset(self,s,red,index):
+        if index in self.registered:self.__init__()
+        self.registered.add(index)
+        if self.board is None:
+            self.board=Geometry(s,red)
+            self.win=(s.get_blue_food() if red else s.get_red_food()).count()-2
 
-# BEGIN TRAINED COUNTS -- replaced reproducibly by train_model.py
-TRAINED_COUNTS = {'bank/2/1': [269, 24],
- 'bank/3/1': [1876, 1491],
- 'bank/3/2': [155, 4],
- 'bank/4/1': [1037, 1182],
- 'bank/4/2': [260, 144],
- 'bank/4/3': [10, 0],
- 'bank/5/1': [407, 347],
- 'bank/5/2': [81, 79],
- 'bank/5/3': [9, 7],
- 'chase/2/1': [9, 0],
- 'chase/3/1': [1541, 80],
- 'chase/3/2': [32, 2],
- 'chase/4/1': [1197, 104],
- 'chase/4/2': [184, 11],
- 'chase/4/3': [1, 0],
- 'chase/5/1': [271, 33],
- 'chase/5/2': [90, 4],
- 'chase/5/3': [2, 0],
- 'escape/2/1': [6, 4],
- 'escape/3/1': [218, 271],
- 'escape/4/1': [33, 40],
- 'escape/4/2': [174, 145],
- 'escape/5/2': [23, 18],
- 'escape/5/3': [40, 51],
- 'forage/2/1': [161, 0],
- 'forage/3/1': [1910, 128],
- 'forage/3/2': [36, 0],
- 'forage/4/1': [1647, 157],
- 'forage/4/2': [257, 38],
- 'forage/4/3': [9, 0],
- 'forage/5/1': [461, 40],
- 'forage/5/2': [134, 27],
- 'forage/5/3': [8, 0],
- 'patrol/2/1': [645, 205],
- 'patrol/3/1': [16052, 5146],
- 'patrol/3/2': [902, 39],
- 'patrol/4/1': [3522, 2646],
- 'patrol/4/2': [1613, 808],
- 'patrol/4/3': [1023, 221],
- 'patrol/5/1': [675, 818],
- 'patrol/5/2': [301, 222],
- 'patrol/5/3': [487, 211]}
-# END TRAINED COUNTS
+class Player(Agent):
+    def register_initial_state(self,s):
+        self.red=s.is_on_red_team(self.index);self.team.reset(s,self.red,self.index)
+        self.b=self.team.board;self.rng=random.Random(389+self.index)
+        self.recent=deque(maxlen=15);self.target=-1;self.label='';self.prev=-1
+        g=getattr(self,'theta',None) or PARAMS
+        self.params={k:np.asarray(v,float) for k,v in g.items()}
+        self.groups=self.params['groups']
+        self.ogrp=np.array([0,1,2,3,3,0,4,0,5,5,6,6,1,1,1,6,2,2,2,2,2,5,3,3,3,3,3,3,3,3,3,3,0,0,0,0,0,0,0,0,0,0])
+        self.mgrp=np.array([3,5,5,5,5,5,4,4,4,1,0,4,6])
+        self.memory=np.zeros(12)
+    def observation_function(self,s):return s.make_observation(self.index)
+    def encode(self,s):
 
-STEPS = ((Directions.NORTH, (0, 1)), (Directions.SOUTH, (0, -1)),
-         (Directions.EAST, (1, 0)), (Directions.WEST, (-1, 0)),
-         (Directions.STOP, (0, 0)))
-Task = namedtuple("Task", "kind target enemy", defaults=(None,))
-
-
-def normalize(weights):
-    total = sum(weights.values())
-    return {p: value / total for p, value in weights.items() if value > 0} if total else {}
-
-
-class Arena:
-    """Known map geometry, shared by inference, navigation and local rollouts."""
-
-    def __init__(self, state, distancer=None):
-        walls = state.get_walls()
-        self.midline, self.height = walls.width // 2, walls.height
-        cells = set(walls.as_list(False))
-        self.graph = {p: [(a, (p[0] + dx, p[1] + dy)) for a, (dx, dy) in STEPS
-                          if (p[0] + dx, p[1] + dy) in cells] for p in cells}
-        self.distancer = distancer or Distancer(state.data.layout)
-        self.distancer.get_maze_distances()
-        self.borders = {}
-        for red in (False, True):
-            x = self.midline - 1 if red else self.midline
-            other = x + (1 if red else -1)
-            self.borders[red] = [(x, y) for y in range(walls.height)
-                                 if (x, y) in cells and (other, y) in cells]
-
-    def home(self, pos, red):
-        return (pos[0] < self.midline) == red
-
-    def d(self, a, b):
-        return self.distancer.get_distance(a, b)
-
-    def border(self, state, index):
-        return self.borders[state.is_on_red_team(index)] or [state.get_initial_agent_position(index)]
-
-    def food(self, state, red):
-        return (state.get_blue_food() if red else state.get_red_food()).as_list()
-
-    def seen(self, state, index):
-        red = state.is_on_red_team(index)
-        ours = state.get_red_team_indices() if red else state.get_blue_team_indices()
-        enemies = state.get_blue_team_indices() if red else state.get_red_team_indices()
-        positions = [state.get_agent_position(i) for i in ours]
-        return {i: state.get_agent_position(i) for i in enemies
-                if state.get_agent_position(i) is not None
-                and any(p is not None and manhattan_distance(p, state.get_agent_position(i)) <= 5
-                        for p in positions)}
-
-    def preferred(self, state, index, pos):
-        """Partition legal moves into goal-directed moves and alternatives."""
-        red = state.is_on_red_team(index)
-        own = state.get_agent_state(index)
-        others = state.get_blue_team_indices() if red else state.get_red_team_indices()
-        invaders = [state.get_agent_position(i) for i in others
-                    if state.get_agent_position(i) is not None
-                    and not self.home(state.get_agent_position(i), not red)
-                    and manhattan_distance(pos, state.get_agent_position(i)) <= 5]
-        escape = False
-        if self.home(pos, red) and invaders:
-            context = "escape" if own.scared_timer else "chase"
-            goals, escape = invaders, bool(own.scared_timer)
-        elif not self.home(pos, red):
-            guards = [state.get_agent_position(i) for i in others
-                      if state.get_agent_position(i) is not None
-                      and self.home(state.get_agent_position(i), not red)
-                      and state.get_agent_state(i).scared_timer <= 3
-                      and manhattan_distance(pos, state.get_agent_position(i)) <= 4]
-            context = "bank" if own.num_carrying >= 4 or guards else "forage"
-            goals = self.border(state, index) if context == "bank" else self.food(state, red)
-        else:
-            context, goals = "patrol", self.border(state, index)
-        goals = goals or [pos]
-        distances = {a: min(self.d(p, target) for target in goals) for a, p in self.graph[pos]}
-        value = max(distances.values()) if escape else min(distances.values())
-        preferred = {a for a, distance in distances.items() if distance == value}
-        key = "%s/%s/%s" % (context, len(distances), len(preferred))
-        return key, list(distances), preferred
-
-    def route(self, start, target, red, risk=None, stay_home=False, recent=()):
-        if start == target:
-            return Directions.STOP
-        if target not in self.graph:
-            return None
-        queue = [(manhattan_distance(start, target), 0, start, None)]
-        best = {start: 0}
-        while queue:
-            _, cost, pos, first = heapq.heappop(queue)
-            if cost != best[pos]:
-                continue
-            if pos == target:
-                return first
-            for action, nxt in self.graph[pos]:
-                if nxt == pos or stay_home and not self.home(nxt, red):
-                    continue
-                step = 1 + (risk(nxt) if risk else 0)
-                if pos == start:
-                    step += 0.2 * recent.count(nxt)
-                new = cost + step
-                if new < best.get(nxt, float("inf")):
-                    best[nxt] = new
-                    heapq.heappush(queue, (new + manhattan_distance(nxt, target), new,
-                                          nxt, first or action))
-        return None
-
-
-class OpponentModel:
-    """Small Beta-smoothed frequency tables, not a neural network."""
-
-    def __init__(self, uniform=False):
-        self.uniform = uniform
-        self.online = {}
-        self.updates = 0
-
-    def counts(self, index, key):
-        cache_key = index, key
-        if cache_key not in self.online:
-            _, n, k = key.split("/")
-            chance = int(k) / int(n)
-            yes, no = TRAINED_COUNTS.get(key, (0, 0))
-            mean = (yes + 2 * chance) / (yes + no + 2)
-            strength = min(PRIOR_STRENGTH, yes + no)
-            self.online[cache_key] = [mean * strength + 2 * chance,
-                                      (1 - mean) * strength + 2 * (1 - chance)]
-        return self.online[cache_key]
-
-    def probabilities(self, arena, state, index, pos):
-        key, actions, preferred = arena.preferred(state, index, pos)
-        n, k = len(actions), len(preferred)
-        if self.uniform or k == n:
-            return {a: 1 / n for a in actions}
-        yes, no = self.counts(index, key)
-        p = yes / (yes + no)
-        return {a: p / k if a in preferred else (1 - p) / (n - k) for a in actions}
-
-    def learn(self, arena, state, index, pos, action):
-        key, actions, preferred = arena.preferred(state, index, pos)
-        if not self.uniform and len(preferred) < len(actions) and action in actions:
-            self.counts(index, key)[0 if action in preferred else 1] += 1
-            self.updates += 1
-
-
-class BeliefTracker:
-    def __init__(self, arena, state, indices, model, tracking=True):
-        self.arena, self.indices, self.model = arena, indices, model
-        self.enemies = [i for i in range(state.get_num_agents()) if i not in indices]
-        self.beliefs = {i: {state.get_initial_agent_position(i): 1.0} for i in self.enemies}
-        self.last_time = state.data.timeleft
-        self.previous = state.deep_copy()
-        self.processed = deque(maxlen=16)
-        self.tracking = tracking
-        self.recoveries = 0
-        self.food_clues = 0
-
-    def predict(self, state, enemy, belief):
-        next_belief = defaultdict(float)
-        for pos, mass in belief.items():
-            for action, probability in self.model.probabilities(self.arena, state, enemy, pos).items():
-                nxt = dict(self.arena.graph[pos])[action]
-                next_belief[nxt] += mass * probability
-        return dict(next_belief)
-
-    def observe(self, state, observer):
-        key = state.data.timeleft, observer
-        if key in self.processed:
-            return
-        elapsed = max(0, self.last_time - state.data.timeleft)
-        actors = [(observer - elapsed + j) % state.get_num_agents() for j in range(elapsed)]
-        positions = {i: state.get_agent_position(i) for i in self.indices}
-        defending = self.arena.food(state, not state.is_on_red_team(observer))
-        old_food = set(self.arena.food(self.previous, not state.is_on_red_team(observer)))
-        missing = old_food - set(defending)
-        readings = state.get_agent_distances()
-        for enemy in self.enemies:
-            steps = actors.count(enemy)
-            before = self.previous.get_agent_position(enemy)
-            now = state.get_agent_position(enemy)
-            if before is not None and now is not None and steps == 1:
-                delta = now[0] - before[0], now[1] - before[1]
-                action = next((a for a, vector in STEPS if vector == delta), None)
-                previous_agent = self.previous.get_agent_state(enemy)
-                current_agent = state.get_agent_state(enemy)
-                captured = (previous_agent.num_carrying > current_agent.num_carrying
-                            and previous_agent.num_returned == current_agent.num_returned)
-                if action is not None and not captured:
-                    self.model.learn(self.arena, self.previous, enemy, before, action)
-            belief = self.beliefs[enemy]
-            if self.tracking:
-                for _ in range(steps):
-                    belief = self.predict(self.previous, enemy, belief)
+        b=self.b;d=b.dist;idx=b.idx;team=self.team
+        i=self.index;red=self.red;mate=(i+2)%4
+        p=idx[s.get_agent_position(i)];m=idx[s.get_agent_position(mate)]
+        own=s.get_agent_state(i);partner=s.get_agent_state(mate);load=own.num_carrying
+        opp=s.get_blue_team_indices() if red else s.get_red_team_indices()
+        now=1200-s.data.timeleft;left=s.data.timeleft//4
+        if self.prev>=0 and d[p,self.prev]>1:
+            self.target=-1;self.label='';self.recent.clear()
+        self.recent.append(p)
+        acts=np.array([NAMES.index(a) for a in s.get_legal_actions(i)])
+        ns=b.moves[p,acts];n=len(b.xy)
+        foods=np.array([idx[z] for z in (s.get_blue_food() if red else s.get_red_food()).as_list()],int)
+        fdef={idx[z] for z in (s.get_red_food() if red else s.get_blue_food()).as_list()}
+        if team.defended is not None:
+            for eaten in team.defended-fdef:team.bite[eaten]=now
+        team.defended=fdef;team.bite={k:t for k,t in team.bite.items() if now-t<=24}
+        caps=np.array([idx[z] for z in (s.get_blue_capsules() if red else s.get_red_capsules())],int)
+        enemycarry=0;inv=[];threat=np.full(n,80.);immediate=np.full(n,80.)
+        timer=min(s.get_agent_state(j).scared_timer for j in opp)
+        for j in opp:
+            o=s.get_agent_state(j);xy=s.get_agent_position(j)
+            if xy is not None:
+                team.sights[j]=(idx[xy],now,o.is_pacman)
+            elif j in team.sights and team.sights[j][2]!=o.is_pacman:
+                del team.sights[j]
+            k,t,flag=team.sights.get(j,(-1,-1000,False));age=(now-t)/4
+            if o.is_pacman:enemycarry+=o.num_carrying
+            if k<0 or age>9:continue
+            if o.is_pacman:
+                inv.append((k,o.num_carrying,age))
             else:
-                belief = {p: 1.0 for p in self.arena.graph}
-            if now is not None:
-                self.beliefs[enemy] = {now: 1.0}
-                continue
-            enemy_state = state.get_agent_state(enemy)
-            enemy_red = state.is_on_red_team(enemy)
-            allowed = [p for p in self.arena.graph
-                       if (not self.arena.home(p, enemy_red)) == enemy_state.is_pacman
-                       and all(manhattan_distance(p, teammate) > 5 for teammate in positions.values())
-                       and not (enemy_state.is_pacman and p in defending)]
-            prior = self.previous.get_agent_state(enemy)
-            if (prior.is_pacman and not enemy_state.is_pacman
-                    and prior.num_carrying > enemy_state.num_carrying
-                    and prior.num_returned == enemy_state.num_returned):
-                spawn = state.get_initial_agent_position(enemy)
-                respawn = {spawn: 1.0}
-                for _ in range(steps):
-                    respawn = self.predict(state, enemy, respawn)
-                belief = {p: respawn.get(p, 0) + (1 if p == spawn else 0) for p in allowed}
-            # With one enemy move between observations, one missing dot identifies its eater.
-            clue = (next(iter(missing)) if self.tracking and len(missing) == 1 and steps == 1
-                    and sum(actors.count(e) for e in self.enemies) == 1 and enemy_state.is_pacman else None)
-            if clue is not None and clue in allowed:
-                belief = {clue: 1.0}
-                self.food_clues += 1
-            weighted = {}
-            for p in allowed:
-                likelihood = 1.0
-                if readings is not None:
-                    distance = manhattan_distance(positions[observer], p)
-                    likelihood = state.get_distance_prob(distance, readings[enemy])
-                weighted[p] = belief.get(p, 0) * likelihood
-            posterior = normalize(weighted)
-            if not posterior:
-                # Captures, ambiguous evidence or an approximate model can exhaust support.
-                posterior = normalize({p: state.get_distance_prob(
-                    manhattan_distance(positions[observer], p), readings[enemy])
-                    if readings is not None else 1.0 for p in allowed})
-                self.recoveries += 1
-            self.beliefs[enemy] = posterior or {state.get_initial_agent_position(enemy): 1.0}
-        self.previous = state.deep_copy()
-        self.last_time = state.data.timeleft
-        self.processed.append(key)
+                # Stale sightings fade instead of freezing an opponent at its last known tile.
+                eta=np.maximum(d[k],o.scared_timer)+age*1.4
+                threat=np.minimum(threat,eta)
+                if age<=1:immediate=np.minimum(immediate,eta)
+        if any(s.get_agent_state(j).is_pacman for j in opp):
+            for k,t in team.bite.items():
+                if not any(d[k,v]<4 for v,_,_ in inv):
+                    inv.append((k,enemycarry,(now-t)/4+1))
+        close=float(threat[p]); sign=1 if red else -1
+        win=b.nearhome[p];needed=team.win-own.num_returned-partner.num_returned
+        prev_m=team.targets.get(mate,(-1,'',-1))
+        # Each row is a public point of interest, not a prescribed action. The values
+        # of points, legal edges and movement features are fitted, not coded here.
+        ctx=np.array([1,load>0,min(load,10)/10,b.home[p],bool(inv),
+            clip((7-close)/7,0,1),min(timer,30)/30,clip((left-40)/150,-1,1),
+            clip(sign*s.get_score()/15,-1,1),b.home[m],min(1,enemycarry/8),i>=2],float)
+        ids=[];kinds=[];features=[]
+        def token(z,kind,extra):
+            row=np.zeros(42)
+            row[('food','caps','bank','chase','cover','idle').index(kind)]=1.
+            row[6]=int(z==self.target and kind==self.label)
+            for col,value in extra:row[col]=value
+            row[36]=clip(float(d[p,z])/20,0,2)
+            row[37]=min(1,float(d[m,z])/12)
+            row[38]=min(1,float(b.nearhome[z])/15)
+            row[39]=min(1,float(b.depth[z])/8)
+            row[40]=min(1,float(threat[z])/12)
+            row[41]=int(b.home[z])
+            ids.append(z);kinds.append(kind);features.append(row)
+        if len(foods):
+            density=np.minimum(4,(d[np.ix_(foods,foods)]<=3).sum(1)-1)
+            risk=np.maximum(0,4-np.maximum(0,threat[foods]-np.minimum(5.,d[p,foods]*.5)))
+            trap=np.minimum(14,np.maximum(0,b.depth[foods]*2+2-np.maximum(0,threat[b.mouth[foods]]-d[p,b.mouth[foods]]*.45)))
+            reserved=np.zeros(len(foods))
+            if prev_m[1] in ('food','caps') and now-prev_m[2]<12:
+                reserved=np.maximum(0,5-d[prev_m[0],foods])*(d[m,foods]<=d[p,foods]+3)
+            crowded=np.maximum(0,4-d[m,foods])*(d[m,foods]<d[p,foods])
+            for j,z in enumerate(foods):
+                token(z,'food',[(7,density[j]),(8,risk[j]),(9,trap[j]),(10,reserved[j]),(11,crowded[j])])
+        for z in caps:
+            token(z,'caps',[(12,clip((7-close)/6,0,1)),(13,min(load,4)/4),(14,max(0,timer-d[p,z]+3)),
+                (15,int(prev_m[1]=='caps' and now-prev_m[2]<12 and z==prev_m[0] and d[m,z]<d[p,z]))])
+        if load:
+            for z,adj in zip(b.gates,b.otherg):
+                token(z,'bank',[(16,load),(17,clip((6-close)/4,0,1)),(18,clip((win+3-timer)/5,0,1)*int(timer>0)),
+                    (19,max(0,(load+partner.num_carrying-needed+1))/max(2,needed)),(20,int(load>=needed or left<=win+4)),
+                    (21,max(0,3-max(0,threat[adj]-d[p,z]*.45)))])
+        for loc,cargo,age in inv:
+            # Include both the observed position and its nearest home crossing.
+            ext=[(22,min(9,cargo)),(23,age),(24,int(not b.home[p])),(25,load),
+                 (26,int(b.home[m] and d[m,loc]+1<d[p,loc])),(27,min(10,own.scared_timer)),
+                 (28,int(own.scared_timer>0)),(32,int(own.scared_timer>4))]
+            token(loc,'chase',ext)
+            g=int(b.gates[np.argmin(d[loc,b.gates])])
+            token(g,'cover',ext+[(29,min(4,cargo)),(30,int(d[p,g]>=d[loc,g]+1)),(31,int(not cargo))])
+        # All remaining food can be in transit. Offer the crossings even when a
+        # frightened defender can see an invader but cannot capture it.
+        if not len(foods) and not len(caps) and not load:
+            for z in b.gates:token(z,'idle',[])
+        ts=np.asarray(ids,int);base=np.asarray(features)
+        ordinary=d[np.ix_(ns,ts)].astype(float)
+        detour=np.zeros_like(ordinary)
+        outside=~b.home[ts]
+        if b.home[p] and np.any(outside) and threat.min()<10:
+            fee=2.6*np.maximum(0,5-np.maximum(0,threat[b.otherg]-d[p,b.gates]*.45))
+            cr=d[np.ix_(ns,b.otherg)][:,:,None]+d[np.ix_(b.otherg,ts[outside])][None,:,:]
+            detour[:,outside]=(cr+fee[None,:,None]).min(1)-ordinary[:,outside]
+        willcap=np.isin(ns,caps);off=~b.home[ns]
+        hazard=np.where(off & ~willcap,immediate[ns],80.)
+        capture=np.zeros(len(acts))
+        for loc,cargo,age in inv:
+            if own.scared_timer:hazard=np.minimum(hazard,np.where(~off,d[loc,ns]+age,80.))
+            else:capture+=((ns==loc)&~off)*(age==0)
+        recent=list(self.recent)
+        move=np.column_stack([capture,hazard<.9,(hazard>=.9)&(hazard<1.9),
+            (hazard>=1.9)&(hazard<2.9),(hazard>=2.9)&(hazard<3.9),
+            off*~willcap*np.minimum(9,np.maximum(0,2+b.depth[ns]-threat[b.mouth[ns]])),
+            [recent[-7:].count(int(q)) for q in ns],[recent.count(int(q)) for q in ns],
+            acts==4,willcap*(timer<4),np.isin(ns,foods),off,d[ns,m]<=1])
+        return locals()
+
+    def get_action(self,s):
+        f=self.encode(s)
+        base=f['base'];ctx=f['ctx'];move=f['move'];acts=f['acts']
+        g=self.params
+        # Context memory, per-object attention, and the final move head are part of
+        # one policy. No teacher call, winner/return override, or hard safety choice.
+        self.memory=.6*self.memory+.4*ctx
+        mod=(self.groups*self.memory).sum(axis=1)
+        obj=(base*(g['object']*np.exp(np.clip(mod[self.ogrp],-.9,.9)))).sum(axis=1)
+        local=(move*(g['move']*np.exp(np.clip(mod[self.mgrp],-.9,.9)))).sum(axis=1)
+        ratings=obj[None,:]+g['edge'][0]*f['ordinary']+g['edge'][1]*f['detour']
+        jj=np.argmax(ratings,axis=1);raw=ratings[np.arange(len(acts)),jj]+local
+        raw+=np.array([self.rng.random()*.09 for _ in acts])
+        ai=int(np.argmax(raw));j=jj[ai]
+        self.target=f['ids'][j];self.label=f['kinds'][j];self.prev=f['p']
+        self.team.targets[self.index]=(self.target,self.label,f['now'])
+        return NAMES[acts[ai]]
 
 
-def effective_task(arena, state, index, task):
-    pos = state.get_agent_position(index)
-    red = state.is_on_red_team(index)
-    own = state.get_agent_state(index)
-    border = arena.border(state, index)
-    home = min(border, key=lambda p: arena.d(pos, p))
-    food = arena.food(state, red)
-    remaining = state.data.timeleft // state.get_num_agents()
-    if own.num_carrying and (own.num_carrying >= EMERGENCY_LOAD
-                            or remaining <= arena.d(pos, home) + 4):
-        return Task("bank", home)
-    if task.kind in ("intercept", "guard") and not arena.home(pos, red):
-        return Task("bank", home)
-    if task.kind == "intercept":
-        visible = arena.seen(state, index).get(task.enemy)
-        if visible is not None and state.get_agent_state(task.enemy).is_pacman:
-            if own.scared_timer:
-                return Task("guard", max(border, key=lambda p: arena.d(p, visible)))
-            return Task("intercept", visible, task.enemy)
-        if not state.get_agent_state(task.enemy).is_pacman:
-            return Task("guard", home)
-    completed = ((task.kind == "bank" and arena.home(pos, red) and not own.num_carrying)
-                 or (task.kind == "raid" and task.target not in food)
-                 or (task.kind == "capsule" and task.target not in state.get_capsules()))
-    if completed:
-        if own.num_carrying and (task.kind == "capsule" or not food):
-            return Task("bank", home)
-        return Task("raid", min(food, key=lambda p: arena.d(pos, p))) if food else Task("guard", home)
-    return task
-
-
-def visible_risk(arena, state, index, pos):
-    red, own = state.is_on_red_team(index), state.get_agent_state(index)
-    penalty = 0
-    for enemy, location in arena.seen(state, index).items():
-        other = state.get_agent_state(enemy)
-        dangerous = ((not arena.home(pos, red) and not other.is_pacman and other.scared_timer <= 3)
-                     or (arena.home(pos, red) and own.scared_timer > 0 and other.is_pacman))
-        if dangerous:
-            distance = arena.d(pos, location)
-            penalty += {0: 2000, 1: 1000, 2: 35, 3: 8, 4: 2}.get(distance, 0)
-    return penalty
-
-
-def rollout_move(arena, state, index, task):
-    task = effective_task(arena, state, index, task)
-    pos, red = state.get_agent_position(index), state.is_on_red_team(index)
-    stay_home = task.kind in ("guard", "intercept") and arena.home(pos, red)
-    candidates = [(a, p) for a, p in arena.graph[pos] if not stay_home or arena.home(p, red)]
-    return max(candidates, key=lambda item: (
-        -arena.d(item[1], task.target) - visible_risk(arena, state, index, item[1]),
-        item[0] != Directions.STOP))[0]
-
-
-def navigation_move(arena, state, index, task, risk_map, recent=()):
-    """Use the same first-step navigation in planning and real execution."""
-    task = effective_task(arena, state, index, task)
-    pos, red = state.get_agent_position(index), state.is_on_red_team(index)
-    own = state.get_agent_state(index)
-    risk = lambda p: risk_map.get(p, 0) * (1 + own.num_carrying / 4)
-    stay_home = task.kind in ("guard", "intercept") and arena.home(pos, red)
-    planned = arena.route(pos, task.target, red, risk, stay_home, recent)
-    legal, options = state.get_legal_actions(index), []
-    expected_positions = dict(arena.graph[pos])
-    for action in legal:
-        successor = state.generate_successor(index, action)
-        nxt = successor.get_agent_position(index)
-        if stay_home and not arena.home(nxt, red):
-            continue
-        safety = -10000 * (nxt != expected_positions[action]) - visible_risk(arena, successor, index, nxt)
-        options.append((action, nxt, safety))
-    intended = next((item for item in options if item[0] == planned), None)
-    if intended is not None and intended[2] > -1000:
-        return intended[0]
-    return max(options, key=lambda item: (item[2], -recent.count(item[1]),
-                                          item[0] != Directions.STOP))[0] if options else legal[0]
-
-
-def terminal_value(arena, state, red):
-    """Heuristic tail value; carried food is NOT treated as banked score."""
-    score = state.get_score() * (1 if red else -1)
-    if state.is_over() or state.data.timeleft <= 0:
-        return score + (30 if score > 0 else -30 if score < 0 else 0)
-    potential = 0
-    moves = state.data.timeleft // state.get_num_agents()
-    for index in range(state.get_num_agents()):
-        own_red = state.is_on_red_team(index)
-        pos = state.get_agent_position(index)
-        distance = min(arena.d(pos, p) for p in arena.border(state, index))
-        own = state.get_agent_state(index)
-        sign = 1 if own_red == red else -1
-        if own.num_carrying and distance < moves:
-            danger = visible_risk(arena, state, index, pos)
-            safety = 0.15 if danger >= 1000 else 0.6 if danger >= 35 else 1.0
-            potential += sign * 0.65 * own.num_carrying * DISCOUNT ** distance * safety
-        elif not own.num_carrying:
-            food = arena.food(state, own_red)
-            if food:
-                closest = min(food, key=lambda p: arena.d(pos, p))
-                trip = arena.d(pos, closest) + min(arena.d(closest, p) for p in arena.border(state, index))
-                if trip < moves:
-                    potential += sign * DISCOUNT ** trip
-    return score + potential
-
-
-class BudgetExpired(Exception):
-    pass
-
-
-class TeamCoordinator:
-    def __init__(self, indices, variant="full"):
-        self.indices, self.variant = tuple(indices), variant
-        self.arena = None
-
-    def reset(self, state, distancer):
-        self.arena = Arena(state, distancer)
-        self.model = OpponentModel(uniform=self.variant == "uniform")
-        self.tracker = BeliefTracker(self.arena, state, self.indices, self.model,
-                                     tracking=self.variant != "no_tracking")
-        self.rng = random.Random(7301 + self.indices[0])
-        self.assignments = {}
-        self.plan_time = None
-        self.signature = None
-        self.last_evaluation = []
-        self.history = deque(maxlen=120)
-        self.stats = defaultdict(int)
-        self.recent = {i: deque(maxlen=8) for i in self.indices}
-        self.planning_risks = {i: {} for i in self.indices}
-
-    def risk_map(self, state, index):
-        arena = self.arena
-        red, own = state.is_on_red_team(index), state.get_agent_state(index)
-        result = defaultdict(float)
-        for enemy, belief in self.tracker.beliefs.items():
-            other = state.get_agent_state(enemy)
-            if (not other.is_pacman and other.scared_timer > 3) or (other.is_pacman and not own.scared_timer):
-                continue
-            for location, mass in belief.items():
-                queue, seen = deque([(location, 0)]), {location}
-                while queue:
-                    cell, distance = queue.popleft()
-                    if (not arena.home(cell, red)) != other.is_pacman:
-                        result[cell] += mass * (2000, 1000, 35, 8)[distance]
-                    if distance < 3:
-                        for _, nxt in arena.graph[cell]:
-                            if nxt not in seen:
-                                seen.add(nxt)
-                                queue.append((nxt, distance + 1))
-        return result
-
-    def tasks(self, state, index):
-        arena, tracker = self.arena, self.tracker
-        pos, red = state.get_agent_position(index), state.is_on_red_team(index)
-        own = state.get_agent_state(index)
-        border = arena.border(state, index)
-        result = []
-        if own.num_carrying:
-            result.append(Task("bank", min(border, key=lambda p: arena.d(pos, p))))
-        food = arena.food(state, red)
-        for upper in (False, True):
-            group = [p for p in food if (p[1] >= arena.height // 2) == upper]
-            if group:
-                result.append(Task("raid", min(group, key=lambda p: arena.d(pos, p))))
-        if len([t for t in result if t.kind == "raid"]) < 2:
-            result.extend(Task("raid", p) for p in sorted(food, key=lambda p: arena.d(pos, p))[:2])
-        for enemy, belief in tracker.beliefs.items():
-            if state.get_agent_state(enemy).is_pacman and belief:
-                target = max(belief, key=lambda p: belief[p] / (1 + arena.d(pos, p)))
-                result.append(Task("intercept", target, enemy))
-        result.append(Task("guard", min(border, key=lambda p: arena.d(pos, p))))
-        capsules = state.get_blue_capsules() if red else state.get_red_capsules()
-        if capsules:
-            closest = min(capsules, key=lambda p: arena.d(pos, p))
-            if arena.d(pos, closest) <= 6:
-                result.append(Task("capsule", closest))
-        old = self.assignments.get(index)
-        if old and old.kind == "raid" and old.target in food:
-            result.append(old)
-        remaining = state.data.timeleft // state.get_num_agents()
-        if own.num_carrying and remaining <= min(arena.d(pos, p) for p in border) + 4:
-            result = [task for task in result if task.kind == "bank"]
-        if self.variant == "fixed":
-            attack = index == self.indices[0]
-            result = [t for t in result if (t.kind not in ("guard", "intercept")) == attack]
-        return list(dict.fromkeys(result)) or [Task("guard", border[0])]
-
-    def estimate(self, state, index, task):
-        arena = self.arena
-        distance = arena.d(state.get_agent_position(index), task.target)
-        if task.kind == "bank":
-            return state.get_agent_state(index).num_carrying * DISCOUNT ** distance
-        if task.kind == "raid":
-            back = min(arena.d(task.target, p) for p in arena.border(state, index))
-            return 3 * DISCOUNT ** (distance + back)
-        if task.kind == "intercept":
-            return (state.get_agent_state(task.enemy).num_carrying + 1) / (1 + distance / 5)
-        return (0.4 if task.kind == "capsule" else 0.2) * DISCOUNT ** distance
-
-    @staticmethod
-    def same_job(a, b):
-        return (a is not None and b is not None and a.kind == b.kind
-                and (a.enemy == b.enemy if a.kind == "intercept" else
-                     a.target == b.target if a.kind == "raid" else True))
-
-    def pairs(self, state):
-        a, b = self.indices
-        ranked = []
-        for first in self.tasks(state, a):
-            for second in self.tasks(state, b):
-                both_defend = first.kind in ("guard", "intercept") and second.kind in ("guard", "intercept")
-                invaders = [state.get_agent_state(e) for e in self.tracker.enemies
-                            if state.get_agent_state(e).is_pacman]
-                protect_lead = self.arena is not None and state.data.timeleft < 100 and (
-                    state.get_score() * (1 if state.is_on_red_team(a) else -1)) > 0
-                if both_defend and len(invaders) < 2 and not any(e.num_carrying >= 6 for e in invaders) and not protect_lead:
-                    continue
-                if first.kind == second.kind == "raid" and first.target == second.target:
-                    continue
-                if first.kind == second.kind == "intercept" and first.enemy == second.enemy:
-                    continue
-                value = self.estimate(state, a, first) + self.estimate(state, b, second)
-                ranked.append((value, (first, second)))
-        ranked.sort(key=lambda item: item[0], reverse=True)
-        selected, categories = [], set()
-        for _, pair in ranked:
-            category = tuple(t.kind in ("guard", "intercept") for t in pair)
-            if category not in categories:
-                selected.append(pair)
-                categories.add(category)
-        old = tuple(self.assignments.get(i) for i in self.indices)
-        if None not in old and any(pair == old for _, pair in ranked) and old not in selected:
-            selected.append(old)
-        for _, pair in ranked:
-            if len(selected) >= MAX_PAIRS:
-                break
-            if pair not in selected:
-                selected.append(pair)
-        return selected or [(self.tasks(state, a)[0], self.tasks(state, b)[0])]
-
-    def sample_world(self, state):
-        world = state.deep_copy()
-        for enemy, belief in self.tracker.beliefs.items():
-            if world.get_agent_position(enemy) is None:
-                positions, weights = zip(*belief.items())
-                pos = self.rng.choices(positions, weights=weights)[0]
-                other = world.get_agent_state(enemy)
-                other.configuration = Configuration(pos, Directions.STOP)
-                other.is_pacman = not self.arena.home(pos, world.is_on_red_team(enemy))
-        return world
-
-    def rollout(self, world, pair, actor, seed, deadline):
-        rng = random.Random(seed)
-        jobs = dict(zip(self.indices, pair))
-        for step in range(ROLLOUT_CYCLES * world.get_num_agents()):
-            if step % 4 == 0 and time.perf_counter() >= deadline:
-                raise BudgetExpired
-            if world.is_over() or world.data.timeleft <= 0:
-                break
-            if actor in jobs:
-                if step < world.get_num_agents() and hasattr(self, "planning_risks"):
-                    action = navigation_move(self.arena, world, actor, jobs[actor],
-                                             self.planning_risks[actor], self.recent[actor])
-                else:
-                    action = rollout_move(self.arena, world, actor, jobs[actor])
-            else:
-                distribution = self.model.probabilities(self.arena, world, actor,
-                                                         world.get_agent_position(actor))
-                actions, weights = zip(*distribution.items())
-                action = rng.choices(actions, weights=weights)[0]
-            world = world.generate_successor(actor, action)
-            actor = (actor + 1) % world.get_num_agents()
-        return terminal_value(self.arena, world, world.is_on_red_team(self.indices[0]))
-
-    def replan(self, state, observer):
-        candidates = self.pairs(state)
-        self.planning_risks = {i: self.risk_map(state, i) for i in self.indices}
-        deadline = time.perf_counter() + PLAN_SECONDS
-        sums = [0.0] * len(candidates)
-        completed = 0
-        for _ in range(ROLLOUT_SAMPLES):
-            scenario, seed = self.sample_world(state), self.rng.randrange(2 ** 31)
-            round_values = []
-            try:
-                for pair in candidates:
-                    round_values.append(self.rollout(scenario.deep_copy(), pair, observer, seed, deadline))
-            except BudgetExpired:
-                break
-            # Only complete rounds count: every candidate gets identical scenario samples.
-            sums = [a + b for a, b in zip(sums, round_values)]
-            completed += 1
-        switching = [sum(SWITCH_COST for index, task in zip(self.indices, pair)
-                         if index in self.assignments and not self.same_job(task, self.assignments[index]))
-                     for pair in candidates]
-        if completed:
-            values = [total / completed - cost for total, cost in zip(sums, switching)]
-        else:
-            self.stats["budget_fallbacks"] += 1
-            values = [sum(self.estimate(state, i, task) for i, task in zip(self.indices, pair)) - cost
-                      for pair, cost in zip(candidates, switching)]
-        best = max(range(len(candidates)), key=lambda i: values[i])
-        chosen = candidates[best]
-        for index, task in zip(self.indices, chosen):
-            if index in self.assignments and not self.same_job(task, self.assignments[index]):
-                self.stats["task_switches"] += 1
-        self.assignments = dict(zip(self.indices, chosen))
-        kinds = tuple(task.kind for task in chosen)
-        self.history.append((state.data.timeleft, kinds))
-        self.stats["both_defend" if all(k in ("guard", "intercept") for k in kinds) else
-                   "both_attack" if all(k not in ("guard", "intercept") for k in kinds) else "split"] += 1
-        self.stats["replans"] += 1
-        self.stats["rollouts"] += completed * len(candidates)
-        self.last_evaluation = [(pair, value, completed) for pair, value in zip(candidates, values)]
-        self.plan_time = state.data.timeleft
-
-    def job(self, state, observer):
-        self.tracker.observe(state, observer)
-        signature = (state.get_score(), tuple(state.get_agent_state(i).is_pacman
-                                              for i in self.tracker.enemies), len(state.get_capsules()))
-        completed_bank = any(task.kind == "bank" and not state.get_agent_state(i).num_carrying
-                             and self.arena.home(state.get_agent_position(i), state.is_on_red_team(i))
-                             for i, task in self.assignments.items())
-        if (self.plan_time is None or self.plan_time - state.data.timeleft >= REPLAN_PLIES
-                or signature != self.signature or completed_bank):
-            self.replan(state, observer)
-        self.signature = signature
-        return self.assignments[observer]
-
-
-class BayesianAgent(CaptureAgent):
-    def __init__(self, index, coordinator):
-        super().__init__(index)
-        self.coordinator = coordinator
-
-    def register_initial_state(self, state):
-        super().register_initial_state(state)
-        if self.index == self.coordinator.indices[0] or self.coordinator.arena is None:
-            self.coordinator.reset(state, self.distancer)
-
-    def choose_action(self, state):
-        memory = self.coordinator
-        task = effective_task(memory.arena, state, self.index, memory.job(state, self.index))
-        arena = memory.arena
-        pos = state.get_agent_position(self.index)
-        chosen = navigation_move(arena, state, self.index, task, memory.risk_map(state, self.index),
-                                 memory.recent[self.index])
-        memory.recent[self.index].append(pos)
-        memory.stats["actions"] += 1
-        return chosen
-
-
-def create_team(first_index, second_index, is_red, first="BayesianAgent", second="BayesianAgent",
-                num_training=0, variant="full"):
-    if variant not in ("full", "uniform", "fixed", "no_tracking"):
-        raise ValueError("Unknown team variant: " + str(variant))
-    coordinator = TeamCoordinator((first_index, second_index), variant)
-    return [BayesianAgent(first_index, coordinator), BayesianAgent(second_index, coordinator)]
+def create_team(first_index,second_index,is_red,**kwargs):
+    team=Team()
+    agents=[Player(first_index),Player(second_index)]
+    for ag in agents:ag.team=team
+    return agents
