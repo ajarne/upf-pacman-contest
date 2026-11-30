@@ -104,20 +104,87 @@ class Tour:
         self.lastplan=dict(zip(ids,r));self.since=now
         return r
 
+class RelayTour(Tour):
+    """Minimize the later of two food deliveries. Search visits, split, orientation and surplus dots jointly."""
+    def __init__(self):
+        super().__init__();self.rng=np.random.default_rng(321767);self.neigh={};self.initialized=False
+    def neighbors(self,n):
+        if n not in self.neigh:
+            seq=list(range(n));ops=[seq]
+            for i in range(n):
+                for j in range(i+1,n):
+                    ops.append(seq[:i]+seq[i:j+1][::-1]+seq[j+1:])
+                    u=seq.copy();u[i],u[j]=u[j],u[i];ops.append(u)
+                    for a,c in [(i,j),(j,i)]:
+                        u=seq.copy();v=u.pop(a);u.insert(c,v);ops.append(u)
+                    if i+1<j:
+                        u=seq.copy();v=u[i:i+2];del u[i:i+2];u[j-1:j-1]=v;ops.append(u)
+            self.neigh[n]=np.asarray(ops,dtype=np.int16)
+        return self.neigh[n]
+    def solve(self,b,start,order,k,previous,opening,cfg):
+        d=b.d;near=b.near;u,v=start;size=len(order);rng=self.rng
+        def split(rows,full=False):
+            a=rows[:,:k];first=a[:,0,None];last=a[:,-1,None]
+            acc=np.concatenate((np.zeros((len(a),1),np.int32),np.cumsum(d[a[:,:-1],a[:,1:]],axis=1,dtype=np.int32)),axis=1)
+            lf=d[u,first]+near[a];lr=d[u,a]+near[first];rf=d[v,a]+near[last];rr=d[v,last]+near[a]
+            la=np.pad(acc+np.minimum(lf,lr),((0,0),(1,0)))
+            lb=np.pad(acc[:,-1,None]-acc+np.minimum(rf,rr),((0,0),(0,1)))
+            result=np.maximum(la,lb)+.075*(la+lb)
+            if not full:return result.min(1)
+            j=int(result[0].argmin());ar=a[0]
+            x=ar[:j].tolist();y=ar[j:].tolist()
+            if j and lr[0,j-1]<lf[0,j-1]:x.reverse()
+            if j<k and rr[0,j]<rf[0,j]:y.reverse()
+            return [x,y]
+        pool=self.neighbors(size);order=list(map(int,order));s=set(order)
+        warm=[z for z in previous if z in s];warm+=sorted(s-set(warm))
+        candidates=[warm,order]
+        for pivot in [u,v,order[0],order[-1]]:
+            rem=set(order);seq=[];p=pivot
+            while rem:
+                z=min(rem,key=lambda z:(d[p,z],z));seq.append(z);rem.remove(z);p=z
+            candidates.append(seq)
+        # Mixed starts and a best-so-far record escape local minima without increasing move latency.
+        for _ in range(4):
+            off=int(rng.integers(size));candidates.append(order[off:]+order[:off])
+        roots=np.asarray(candidates,int);ev=split(roots);best=roots[int(ev.argmin())].copy();cost=ev.min();cur=best.copy()
+        rounds,batch=(cfg.get('opening_rounds',68),152) if opening else (cfg.get('road_rounds',12),88)
+        for j in range(rounds):
+            cand=cur[pool[rng.integers(len(pool),size=min(len(pool),batch))]]
+            ev=split(cand);i=int(ev.argmin())
+            old=split(cur[None,:])[0]
+            if ev[i]<old:
+                cur=cand[i].copy()
+                if ev[i]<cost:cost=ev[i];best=cur.copy()
+            else:
+                cur=(roots[int(rng.integers(len(roots)))] if j%11==0 else best).copy()
+                for q in range(1+j%3):cur=cur[pool[int(rng.integers(len(pool)))]]
+        return split(best[None,:],True)
+    def plan(self,b,f,p,m,i,now,need,threat,cfg):
+        ids=(i,(i+2)%4);s=set(map(int,f));k=min(len(s),max(0,int(np.ceil(need))))
+        if not k:self.lastplan={j:[] for j in ids};self.frozen=s;return [[],[]]
+        old=[[z for z in self.lastplan.get(j,[]) if z in s] for j in ids]
+        if s<=self.frozen and sum(map(len,old))==k and now-self.since<cfg.get('span',100):return old
+        self.setup(b,f)
+        if len(s)>54:return super().plan(b,f,p,m,i,now,need,threat,cfg)
+        order=self.solve(b,[p,m],self.cycle,k,old[0]+old[1],not self.initialized,cfg)
+        self.initialized=True;self.lastplan=dict(zip(ids,order));self.since=now
+        return order
+
 class Memory:
     def __init__(self):
-        self.board=None;self.registered=set();self.sight={};self.plan={};self.bites={};self.food=None;self.tours=Tour()
+        self.board=None;self.registered=set();self.sight={};self.plan={};self.bites={};self.food=None;self.tours=RelayTour()
 class Player(Agent):
     def register_initial_state(self,s):
         from contest import capture
-        self.win_count=int(capture.TOTAL_FOOD/2)-capture.MIN_FOOD
+        self.win_count=(s.get_blue_food().count()+s.get_red_food().count()+1)//2-capture.MIN_FOOD
         sh=self.shared
         if self.index in sh.registered:sh.__init__()
         sh.registered.add(self.index);self.red=s.is_on_red_team(self.index)
         if sh.board is None:sh.board=Board(s,self.red)
         self.b=sh.board;self.rng=random.Random(getattr(self,'seed',71335)+self.index*923)
         self.epsilon=getattr(self,'epsilon',0);self.beta=getattr(self,'beta',0.4)
-        self.cfg=getattr(self,'cfg',{'tour': 24.0, 'caps': 14.0, 'bankbase': -14.0, 'chase': 7.0})
+        self.cfg=getattr(self,'cfg',{'tour': 24.0, 'caps': 14.0, 'bankbase': -14.0, 'chase': 7.0, 'capslack': 6, 'danger': 8, 'span': 64})
         self.visit=deque(maxlen=16);self.goal=-1;self.kind=-1;self.prev=-1
         data=getattr(self,'net',PACK)
         self.model=None if data is None else [np.asarray(w,dtype=np.float32) for w in data]
@@ -236,6 +303,60 @@ class Player(Agent):
               np.eye(6)[bestkind],np.clip(local,-25,20)/12,foodstep,capstep,np.minimum(10,hazard)/10,
               unit(me.scared_timer/20)*off,b.deep[n]/8.,short/5.,entries/12.,off,(np.arange(5)==4),np.tile(context,(5,1))])
         return features.astype(np.float32),la,bestkind,tz[np.arange(5),bestkind]
+    def relay_move(self,s,base):
+        b=self.b;i=self.index;m=(i+2)%4;d=b.d;p=b.idx[s.get_agent_position(i)]
+        actor=s.get_agent_state(i);mate=s.get_agent_state(m);load=actor.num_carrying
+        op=[(i+1)%4,(i+3)%4];opps=[s.get_agent_state(j) for j in op]
+        need=self.win_count-actor.num_returned-mate.num_returned;left=s.data.timeleft/4
+        eat=lambda z:z is not None
+        food={b.idx[z] for z in (s.get_blue_food() if self.red else s.get_red_food()).as_list()}
+        caps=[b.idx[z] for z in (s.get_blue_capsules() if self.red else s.get_red_capsules())]
+        rem=[z for z in self.shared.tours.lastplan.get(i,[]) if z in food]
+        takehome=bool(load and (not rem or load+mate.num_carrying>=need or left<=b.near[p]+5))
+        if not takehome and not rem:return base
+        nearby=[];enemy_ghosts=0
+        for j,e in zip(op,opps):
+            if e.is_pacman:continue
+            enemy_ghosts+=1
+            seen=self.shared.sight.get(j)
+            if seen and not seen[2] and -s.data.timeleft-seen[1]<=30:nearby.append((seen[0],float(e.scared_timer),(-s.data.timeleft-seen[1])/4))
+        heat=np.full(b.n,100.)
+        for z,t,age in nearby:heat=np.minimum(heat,np.maximum(d[z],t)+.7*age)
+        if self.kind==3 and self.goal>=0 and b.home[p] and d[p,self.goal]<=2 and not actor.scared_timer:return base
+        cfg=self.cfg
+        if cfg.get('safe',1) and b.home[p] and not load and actor.scared_timer==0:
+            for j,e in zip(op,opps):
+                xy=s.get_agent_position(j)
+                if e.is_pacman and xy is not None and e.num_carrying>=4 and d[p,b.idx[xy]]<=3 and self.kind in (3,4):return base
+        n=b.nb[p];legal=np.asarray([x in s.get_legal_actions(i) for x in NAMES]);gates=b.gate
+        if takehome:
+            t=int(gates[np.argmin(d[p,gates]+2.8*np.maximum(0,4-heat[b.exit]))]);kind=2
+        else:t=rem[0];kind=0
+        timer=min(e.scared_timer for e in opps)
+        if caps and enemy_ghosts and timer<10 and not takehome:
+            cc=np.asarray(caps);extra=d[p,cc]+d[cc,t]-d[p,t]
+            mp=b.idx[s.get_agent_position(m)];mg=self.shared.plan.get(m,(-1,-1,0))
+            cost=extra+np.maximum(0,d[p,cc]-heat[cc])*1.6+8*((cc==mg[0])&(d[mp,cc]<d[p,cc]+(m<i)))
+            ix=int(cost.argmin());allow=cfg.get('capslack',3.)+(4 if heat[p]<8 else 0)
+            if cost[ix]<=allow and d[p,cc[ix]]<=max(7,d[p,t]+4):t=int(cc[ix]);kind=1
+        if not b.home[p] and heat[p]<cfg.get('danger',6) and not (t in caps and d[p,t]<=2):return base
+        if b.home[p] and heat[b.exit].min()<4 and self.kind==1 and kind!=1 and self.goal>=0 and d[p,self.goal]<6:return base
+        dest=d[n,t].astype(float)
+        if b.home[p] and not b.home[t] and np.min(heat[b.exit])<8:
+            fee=3.*np.maximum(0,5-np.maximum(0,heat[b.exit]-d[p,gates]*.60))
+            dest=(d[np.ix_(n,b.exit)]+d[b.exit,t]+fee).min(1)
+        if takehome and t==p:return base
+        walks=~b.home[n];is_cap=np.isin(n,caps);danger=np.where(walks&~is_cap,heat[n],100)
+        avail=legal&(danger>1.01)
+        if not np.any(avail):return base
+        nxt=rem[1] if kind==0 and len(rem)>1 else -1
+        v=-dest-.8*np.maximum(0,3.15-danger)+.26*np.isin(n,list(food))+.42*is_cap*(timer<8)
+        v-=.03*np.array([self.visit.count(z) for z in n]);v+=.025*(np.arange(5)==NAMES.index(base))
+        if nxt>=0:v-=.018*d[n,nxt]
+        v-=.5*(np.arange(5)==4)
+        a=int(np.where(avail,v,-1e7).argmax());self.goal=t;self.kind=kind;self.shared.plan[i]=(t,kind,-s.data.timeleft)
+        return NAMES[a]
+
     def get_action(self,s):
         x,mask,kinds,z=self.encode(s);q=x[:,0].copy()
         if self.model is not None:
@@ -251,7 +372,7 @@ class Player(Agent):
             action=int(legal[np.argmax(q[legal]+np.array([self.rng.random()*.035 for _ in legal]))])
         self.goal=int(z[action]);self.kind=int(kinds[action]);self.shared.plan[self.index]=(self.goal,self.kind,-s.data.timeleft)
         if getattr(self,'record',None) is not None:self.record(x,mask,action)
-        return NAMES[action]
+        return self.relay_move(s,NAMES[action])
 def create_team(first_index,second_index,is_red,**kwargs):
     sh=Memory();ags=[Player(first_index),Player(second_index)]
     for ag in ags:ag.shared=sh
@@ -260,7 +381,7 @@ def create_team(first_index,second_index,is_red,**kwargs):
 # This module only takes over after failure to make progress, and drops the commitment on success.
 from heapq import heappop,heappush
 BASE_PAIR=create_team
-ESC_PACK=[[[-0.03418760374188423, -0.038862891495227814, -0.05014488101005554, 0.12886963784694672, 0.11625010520219803, 0.380412757396698, 0.2728768587112427, 0.10358777642250061, 0.4150416851043701, 0.0009481983724981546, -0.1657712757587433, 0.06111697852611542, 0.49197208881378174, 0.4151982367038727, 0.012131958268582821, -0.3075979948043823, 0.5910553336143494, 0.04597510024905205, -0.010993518866598606, -0.48659613728523254, 0.0842452421784401, 0.17199395596981049, -0.3127751052379608, -0.05728602409362793], [0.20800642669200897, 0.10656184703111649, -0.3161306381225586, 0.3203846514225006, 0.20851978659629822, 0.08882550895214081, 0.4203982949256897, 0.3326379060745239, 0.11579909920692444, 0.09154392778873444, 0.22167520225048065, 0.11190173029899597, -0.1662571132183075, 0.6639218330383301, -0.1467173993587494, -0.11290596425533295, 0.1347670555114746, 0.03553541377186775, 0.6041353940963745, -0.03135339915752411, 0.4369193911552429, -0.25086694955825806, -0.04028376191854477, 0.16211433708667755], [0.02187110111117363, -0.024929169565439224, 0.4084363877773285, 0.2388637363910675, 0.31090426445007324, 0.0700516551733017, -0.3063485622406006, 0.014646181836724281, -0.10761446505784988, 0.4122839570045471, 0.4495406448841095, 0.19811636209487915, 0.23294173181056976, -0.04183894395828247, 0.41623976826667786, 0.21020257472991943, 0.0092411357909441, 0.06501132994890213, 0.3268279731273651, 0.39900708198547363, 0.21847003698349, 0.08661095052957535, 0.13837029039859772, 0.1135847195982933], [-0.15827395021915436, -0.28329387307167053, -0.05648031458258629, 0.19610728323459625, 0.3840760588645935, -0.08739005774259567, 0.24850784242153168, -0.0812600776553154, 0.35274678468704224, -0.29081249237060547, -0.24957288801670074, -0.15672561526298523, 0.051047343760728836, 0.16276483237743378, -0.019603516906499863, -0.035351675003767014, -0.2600457966327667, -0.30156999826431274, -0.122207410633564, -0.30387401580810547, 0.06642653793096542, -0.10528526455163956, 0.004892117343842983, -0.19707489013671875], [0.40035971999168396, -0.14073310792446136, -0.4621811509132385, 0.46512919664382935, -0.5698290467262268, -0.15763349831104279, 0.5831335783004761, 0.42834505438804626, 0.26657187938690186, -0.03948044776916504, 0.2088947743177414, 0.08548596501350403, 0.02819082885980606, 0.2571805417537689, 0.07072321325540543, -0.03050430491566658, -0.3907691538333893, 0.15996450185775757, -0.2569156289100647, 0.29650309681892395, 0.48047661781311035, 0.07526611536741257, -0.19900177419185638, 0.11968188732862473], [0.2203792929649353, 0.20272937417030334, 0.5766777396202087, -0.2168276458978653, -0.054179176688194275, 0.06773129850625992, -0.2769578695297241, -0.08423865586519241, -0.32423830032348633, 0.45756977796554565, -0.024232909083366394, 0.08567553013563156, 0.3501114249229431, -0.4745379388332367, 0.4161796271800995, 0.4019867777824402, -0.08125786483287811, 0.38040122389793396, 0.33356398344039917, 0.17153266072273254, 0.030369989573955536, 0.234725221991539, 0.4279862642288208, -0.022264983505010605], [-0.19629885256290436, -0.23651123046875, 0.05799420550465584, 0.018149977549910545, 0.3736444413661957, -0.24337469041347504, 0.20129050314426422, -0.1656130701303482, -0.31560853123664856, -0.37065747380256653, 0.41867199540138245, -0.018881989642977715, -0.7770516872406006, 0.0033084419555962086, -0.4215599298477173, -0.02177153155207634, 0.02763318084180355, 0.22254280745983124, 0.16001228988170624, 0.13069753348827362, -0.16427767276763916, 0.01686736010015011, 0.1293981969356537, 0.022725768387317657], [0.15566152334213257, 0.08754375576972961, -0.0548374280333519, 0.36618855595588684, 0.2149144411087036, 0.3037533164024353, -0.08137718588113785, 0.31141284108161926, 0.4519989788532257, -0.0004577705985866487, 0.08618518710136414, -0.1436527669429779, 0.1394137591123581, 0.12674155831336975, -0.14970791339874268, 0.2692532539367676, 0.37504974007606506, 0.1414080560207367, 0.20365530252456665, -0.01632697507739067, -0.011467095464468002, 0.44251370429992676, -0.21645228564739227, 0.35144612193107605], [-0.0028287675231695175, 0.16845904290676117, 0.2099408209323883, 0.20118770003318787, 0.14190225303173065, 0.10961540788412094, 0.18227986991405487, 0.08522418886423111, 0.0637802928686142, 0.13698409497737885, 0.20573526620864868, 0.14545245468616486, -0.3322182893753052, 0.07441707700490952, -0.20338894426822662, 0.1648406833410263, 0.371927410364151, 0.4079011380672455, -0.009872740134596825, 0.47090524435043335, -0.07280588150024414, 0.26737719774246216, 0.30904948711395264, -0.12880007922649384], [0.19916191697120667, 0.3057803213596344, 0.007114758249372244, -0.07772118598222733, 0.43454256653785706, 0.19875194132328033, 0.3988230526447296, 0.49087780714035034, 0.013339170254766941, 0.14772115647792816, 0.13908281922340393, 0.20993904769420624, -0.31258392333984375, 0.23247715830802917, -0.4305383861064911, 0.13758550584316254, 0.1376773715019226, -0.05896051973104477, 0.29835766553878784, 0.34438756108283997, 0.1128239631652832, 0.24241995811462402, 0.09791984409093857, -0.10015272349119186], [-0.019827544689178467, 0.022104429081082344, 0.36659008264541626, -0.08926095068454742, -0.5834760069847107, -0.10307374596595764, 0.3382512331008911, -0.30251121520996094, -0.3565436601638794, -0.03534451499581337, -0.03808741271495819, 0.3283153772354126, -0.03650771826505661, -0.45810413360595703, -0.1762048453092575, 0.09538130462169647, -0.5943546295166016, 0.26508474349975586, -0.1441798210144043, 0.16952332854270935, 0.23990443348884583, -0.04596652090549469, 0.4087182581424713, -0.011356541886925697], [-0.44964149594306946, -0.09324701875448227, 0.2510473430156708, -0.05120082572102547, -0.20218947529792786, 0.6297799348831177, -0.5457157492637634, -0.6307588219642639, 0.2104288637638092, 0.23798640072345734, -0.8119606375694275, 0.034996166825294495, -0.2584846019744873, -0.019707033410668373, -0.6082649230957031, -0.20307528972625732, 0.44228190183639526, 0.0013408605009317398, -0.495932012796402, 0.06937778741121292, 0.01927788183093071, 0.3717592656612396, 0.21529653668403625, 0.4747854471206665], [0.23348627984523773, 0.1827227771282196, -0.2617436647415161, 0.05381016805768013, -0.17586539685726166, 0.13813714683055878, 0.48346516489982605, 0.2876942455768585, -0.12715432047843933, 0.27830010652542114, 0.04892667010426521, 0.23070046305656433, -0.41743695735931396, 0.3624650239944458, 0.1327868103981018, 0.19523969292640686, -0.4638760983943939, 0.13140234351158142, -0.03816963732242584, 0.019399257376790047, 0.5339580178260803, -0.16411428153514862, 0.22656847536563873, 0.07862433046102524], [0.24068336188793182, -0.1018315851688385, -0.08042045682668686, 0.40149372816085815, 0.4082953631877899, -0.6010289192199707, 0.29824548959732056, 0.3005533516407013, -0.2575910687446594, -0.24558570981025696, 0.45552313327789307, -0.18198175728321075, -0.35765716433525085, 0.45223790407180786, -0.06841254234313965, -0.005694814492017031, -0.6971270442008972, 0.10587331652641296, 0.26698899269104004, -0.05633113533258438, 0.23860514163970947, -0.3915087878704071, 0.19818982481956482, -0.5533833503723145], [-0.06599588692188263, -0.11038114130496979, -0.10587538778781891, 0.15947754681110382, 0.5325682163238525, -0.21045063436031342, -0.27391317486763, 0.21885812282562256, 0.06953435391187668, -0.4281030595302582, 0.19032500684261322, -0.31658998131752014, 0.06004150211811066, 0.20783688127994537, 0.19255167245864868, -0.1892928034067154, 0.048740070313215256, -0.24588990211486816, -0.026525722816586494, -0.3840160369873047, -0.18754775822162628, -0.1955372840166092, -0.38018444180488586, -0.22164510190486908], [0.03488971292972565, 0.23403631150722504, 0.17984738945960999, 0.3608285188674927, -0.20709779858589172, 0.44030359387397766, -0.03801576420664787, -0.021435635164380074, 0.20985814929008484, 0.2112293243408203, 0.06521910429000854, 0.3378585875034332, 0.10232844948768616, 0.031892623752355576, -0.15426872670650482, -0.035332247614860535, 0.24223671853542328, -0.07106626033782959, 0.09287022054195404, 0.3227849006652832, -0.09244821220636368, 0.26090720295906067, -0.12820853292942047, 0.5192487835884094]], [0.08884783834218979, 0.2579248547554016, 0.03714676946401596, -0.14919264614582062, -0.016102047637104988, 0.28736522793769836, -0.17552049458026886, 0.24114692211151123, 0.28840377926826477, 0.12463872879743576, 0.007015576586127281, 0.07210609316825867, -0.011262507177889347, -0.020559679716825485, -0.012589934282004833, 0.0913536325097084, 0.16013334691524506, 0.27980563044548035, 0.15109971165657043, 0.30498287081718445, -0.14509016275405884, 0.40886813402175903, -0.09365691244602203, -0.002220110036432743], [[0.1379692405462265, 0.13686896860599518, -0.15890131890773773, -0.0717713013291359], [0.12559159100055695, 0.07578275352716446, 0.0020556736271828413, 0.015123875811696053], [-0.13108406960964203, 0.07812439650297165, 0.2317829728126526, 0.4288627803325653], [0.02800460159778595, -0.08921413123607635, -0.1056903824210167, -0.11691409349441528], [-0.42625340819358826, -0.14779850840568542, -0.6347166895866394, -0.2921714782714844], [0.2090274691581726, -0.23954665660858154, 0.28588446974754333, 0.21440784633159637], [0.09298545867204666, 0.29070836305618286, 0.553973913192749, -0.5714159607887268], [0.11874166131019592, 0.09957844763994217, -0.3608884811401367, -0.18693499267101288], [0.12101799249649048, -0.3404943346977234, -0.147233247756958, -0.02038007788360119], [0.2330494374036789, 0.130888894200325, 0.1930266171693802, 0.21521031856536865], [0.012259846553206444, 0.406511515378952, -0.3611917197704315, -0.193904846906662], [0.0790577381849289, 0.07047142833471298, 0.19757016003131866, 0.019096408039331436], [0.25442779064178467, 0.2784656286239624, 0.3996696174144745, 0.5292652249336243], [0.10143961012363434, -0.14115199446678162, -0.5463789105415344, -0.3923373818397522], [0.22214263677597046, 0.30064740777015686, 0.26324760913848877, 0.31711819767951965], [0.08174898475408554, 0.18510876595973969, -0.015155939385294914, 0.08123961836099625], [0.3931414484977722, -0.6406887769699097, -0.32722190022468567, 0.1600961685180664], [0.03959592059254646, 0.14044693112373352, 0.12197855114936829, 0.04448560252785683], [0.004693570081144571, 0.13855630159378052, -0.2935989201068878, -0.03408823907375336], [0.07864774763584137, 0.1604708731174469, 0.0756819099187851, 0.17266060411930084], [0.07443249970674515, 0.16521982848644257, 0.07649289071559906, -0.1683405637741089], [0.13145947456359863, -0.12193257361650467, 0.05411588028073311, 0.2736469805240631], [-0.02880539931356907, 0.2242778092622757, 0.2565847337245941, 0.11614774167537689], [0.22572758793830872, -0.136738583445549, 0.1717667430639267, 0.07417082041501999]], [0.12133359909057617, 0.007998784072697163, 0.10816448926925659, 0.09952736645936966]]
+ESC_PACK=None
 class Breakout(Agent):
     def register_initial_state(self,s):
         self.p.register_initial_state(s);self.red=s.is_on_red_team(self.index);self.b=self.p.b
